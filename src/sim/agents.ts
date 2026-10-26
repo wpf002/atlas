@@ -17,7 +17,10 @@ export interface Agent {
   /** Human-readable line for the dossier. */
   note: string;
   state: AgentState;
+  /** Cruising ground speed, in units per second. */
   speed: number;
+  /** Current ground speed. Eases toward `speed` so starts and stops aren't instant. */
+  pace: number;
   phase: number;
   /** Seconds until the agent picks a new destination. */
   dwell: number;
@@ -25,13 +28,21 @@ export interface Agent {
   meetingHold: number;
   /** Heading to turn to on arrival, or null to keep the walking heading. */
   face: number | null;
+  /** Closest the agent has come to its destination on this leg. */
+  best: number;
+  /** Seconds since the agent last got closer to its destination. */
+  stall: number;
 }
 
 const ARRIVE = 0.6;
 /** Fallback half-width, used only where a rig is not to hand. */
 const BODY = 0.6;
-/** Ground speed the walk clip was authored at, in units per second. */
-const STRIDE_SPEED = 2.3;
+/** Ground speed the walk clip was authored at, in units per second. Measured from the planted foot. */
+const STRIDE_SPEED = 2.4;
+/** Units per second squared, for both speeding up and slowing down. */
+const ACCEL = 2.6;
+/** Distance over which an agent slows to a stop. */
+const BRAKE = 1.6;
 
 /** Eases an angle toward a target along the shorter arc. */
 function turn(from: number, to: number, rate: number): number {
@@ -123,12 +134,15 @@ export class World {
         activity: block.activity,
         note: block.note,
         state: 'idle',
-        speed: 1.5 + (index % 4) * 0.18,
+        speed: 1.9 + (index % 4) * 0.16,
+        pace: 0,
         phase: index * 1.7,
         dwell: 1 + Math.random() * 4,
         partner: null,
         meetingHold: 0,
         face: null,
+        best: Infinity,
+        stall: 0,
       };
       this.agents.push(agent);
       this.byId.set(resident.id, agent);
@@ -185,6 +199,8 @@ export class World {
     // Never aim at a point inside a bench, tree or the fountain.
     if (activity !== 'rest') this.clearOf(dest, agent.rig.radius);
     agent.state = 'walking';
+    agent.best = Infinity;
+    agent.stall = 0;
   }
 
   /** Pulls two nearby, available agents into a conversation. */
@@ -217,8 +233,11 @@ export class World {
     best.meetingHold = a.meetingHold;
     this.clearOf(a.dest.set(midpoint.x - offset, 0, midpoint.z), a.rig.radius);
     this.clearOf(best.dest.set(midpoint.x + offset, 0, midpoint.z), best.rig.radius);
-    a.state = 'walking';
-    best.state = 'walking';
+    for (const agent of [a, best]) {
+      agent.state = 'walking';
+      agent.best = Infinity;
+      agent.stall = 0;
+    }
 
     const subject = MEETING_SUBJECTS[Math.floor(Math.random() * MEETING_SUBJECTS.length)];
     this.feed.push({
@@ -276,13 +295,23 @@ export class World {
    * long: an agent walking at its flank is nowhere near the centre but is very
    * much on course for the wall.
    */
-  private steer(position: Vector3, dirX: number, dirZ: number, body: number): { x: number; z: number } {
-    const margin = body + 0.4;
+  private steer(
+    position: Vector3,
+    dest: Vector3,
+    dirX: number,
+    dirZ: number,
+    distance: number,
+    body: number,
+  ): { x: number; z: number } {
+    const span = Math.min(LOOKAHEAD, distance);
     for (let i = 1; i <= 5; i++) {
-      const reach = (LOOKAHEAD * i) / 5;
+      const reach = (span * i) / 5;
       const px = position.x + dirX * reach;
       const pz = position.z + dirZ * reach;
       for (const o of this.campus.obstacles) {
+        // A station sits right against its prop, inside the usual margin, so
+        // a prop the destination hugs is only avoided by the body itself.
+        const margin = escape(o, dest.x, dest.z, body + 0.4) ? body : body + 0.4;
         const out = escape(o, px, pz, margin);
         if (!out) continue;
         // The way out of the footprint is the surface normal; walking the
@@ -299,7 +328,7 @@ export class World {
           tz = -nx;
         }
         // The nearer the wall, the more the tangent wins over the heading.
-        const near = 1 - reach / LOOKAHEAD;
+        const near = 1 - reach / span;
         const bx = dirX * (1 - 0.7 * near) + tx * (0.45 + 1.3 * near) + nx * 0.25 * near;
         const bz = dirZ * (1 - 0.7 * near) + tz * (0.45 + 1.3 * near) + nz * 0.25 * near;
         const blended = Math.hypot(bx, bz) || 1;
@@ -344,23 +373,39 @@ export class World {
       const dz = agent.dest.z - position.z;
       const distance = Math.hypot(dx, dz);
 
-      if (distance > ARRIVE) {
-        const step = Math.min(distance, dt * agent.speed * 2.1);
-        const heading = this.steer(position, dx / distance, dz / distance, rig.radius);
-        position.x += heading.x * step;
-        position.z += heading.z * step;
+      if (distance < agent.best - 0.05) {
+        agent.best = distance;
+        agent.stall = 0;
+      } else {
+        agent.stall += dt;
+      }
+      // Blocked a step short of the mark counts as there.
+      const blocked = agent.stall > 1.2 && distance < 2.5;
+
+      if (distance > ARRIVE && !blocked) {
+        const heading = this.steer(position, agent.dest, dx / distance, dz / distance, distance, rig.radius);
+        const target = Math.atan2(-heading.x, -heading.z);
+        rig.root.rotation.y = turn(rig.root.rotation.y, target, dt * 4);
+        // Off-heading by more than ~70 degrees, slow almost to a stop and turn first.
+        const facing = rig.root.rotation.y;
+        const align = Math.max(0, -Math.sin(facing) * heading.x - Math.cos(facing) * heading.z);
+        const cruise = agent.speed * Math.min(1, distance / BRAKE) * (0.25 + 0.75 * align);
+        agent.pace += Math.sign(cruise - agent.pace) * Math.min(Math.abs(cruise - agent.pace), ACCEL * dt);
+        const pace = Math.max(agent.pace, 0.35);
+        // Move along the body's facing, so feet and travel agree.
+        const step = Math.min(distance, dt * pace);
+        position.x += -Math.sin(facing) * step;
+        position.z += -Math.cos(facing) * step;
         // Again after the step, so a stride never ends inside a prop.
         this.pushOut(position, rig.radius);
-        // Turn into the heading rather than snapping, or a change of course
-        // spins the whole body on the spot.
-        rig.root.rotation.y = turn(rig.root.rotation.y, Math.atan2(-heading.x, -heading.z), dt * 7);
 
         rig.play('walk');
         // The stride matches ground speed, so nobody moonwalks or mincing-steps.
-        rig.setStride(Math.max(0.55, (agent.speed * 2.1) / STRIDE_SPEED));
+        rig.setStride(Math.max(0.45, pace / STRIDE_SPEED));
         rig.update(dt);
         continue;
       }
+      agent.pace = 0;
 
       // Arrived.
       if (agent.partner) {
