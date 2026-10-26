@@ -32,6 +32,13 @@ export interface Agent {
   best: number;
   /** Seconds since the agent last got closer to its destination. */
   stall: number;
+  /** True while this agent holds the floor in a conversation. */
+  speaking: boolean;
+  /** Seconds until the floor passes to the other side. Kept by the initiator. */
+  turnTimer: number;
+  /** Seconds before this agent will stop for another chat. */
+  chatCooldown: number;
+  greeted: boolean;
 }
 
 const ARRIVE = 0.6;
@@ -143,6 +150,10 @@ export class World {
         face: null,
         best: Infinity,
         stall: 0,
+        speaking: false,
+        turnTimer: 0,
+        chatCooldown: 10 + Math.random() * 30,
+        greeted: false,
       };
       this.agents.push(agent);
       this.byId.set(resident.id, agent);
@@ -203,11 +214,15 @@ export class World {
     agent.stall = 0;
   }
 
+  private available(agent: Agent): boolean {
+    return (
+      agent.state !== 'indoors' && !agent.partner && agent.activity !== 'rest' && agent.chatCooldown <= 0
+    );
+  }
+
   /** Pulls two nearby, available agents into a conversation. */
   private tryMeeting() {
-    const available = this.agents.filter(
-      (a) => a.state !== 'indoors' && !a.partner && a.activity !== 'rest',
-    );
+    const available = this.agents.filter((a) => this.available(a));
     if (available.length < 2) return;
 
     const a = available[Math.floor(Math.random() * available.length)];
@@ -221,43 +236,55 @@ export class World {
         bestDistance = d;
       }
     }
-    if (!best) return;
+    if (best) this.startMeeting(a, best);
+  }
 
-    const midpoint = new Vector3()
-      .addVectors(a.rig.root.position, best.rig.root.position)
-      .multiplyScalar(0.5);
-    const offset = 1.1;
-    a.partner = best;
-    best.partner = a;
-    a.meetingHold = 7 + Math.random() * 6;
-    best.meetingHold = a.meetingHold;
-    this.clearOf(a.dest.set(midpoint.x - offset, 0, midpoint.z), a.rig.radius);
-    this.clearOf(best.dest.set(midpoint.x + offset, 0, midpoint.z), best.rig.radius);
-    for (const agent of [a, best]) {
+  /** Sends two agents to face each other at conversational distance. */
+  private startMeeting(a: Agent, b: Agent) {
+    const pa = a.rig.root.position;
+    const pb = b.rig.root.position;
+    const mx = (pa.x + pb.x) / 2;
+    const mz = (pa.z + pb.z) / 2;
+    let ux = pb.x - pa.x;
+    let uz = pb.z - pa.z;
+    const length = Math.hypot(ux, uz) || 1;
+    ux /= length;
+    uz /= length;
+    const gap = 1 + (a.rig.radius + b.rig.radius) * 0.5;
+    a.partner = b;
+    b.partner = a;
+    a.meetingHold = 8 + Math.random() * 10;
+    b.meetingHold = a.meetingHold;
+    this.clearOf(a.dest.set(mx - ux * gap * 0.5, 0, mz - uz * gap * 0.5), a.rig.radius);
+    this.clearOf(b.dest.set(mx + ux * gap * 0.5, 0, mz + uz * gap * 0.5), b.rig.radius);
+    a.speaking = true;
+    b.speaking = false;
+    a.turnTimer = 2 + Math.random() * 3;
+    for (const agent of [a, b]) {
       agent.state = 'walking';
       agent.best = Infinity;
       agent.stall = 0;
+      agent.greeted = false;
     }
 
     const subject = MEETING_SUBJECTS[Math.floor(Math.random() * MEETING_SUBJECTS.length)];
     this.feed.push({
       time: this.clock.label,
-      headline: `${a.resident.name} × ${best.resident.name}`,
-      detail: `${a.resident.name} and ${best.resident.name} ${subject}.`,
+      headline: `${a.resident.name} × ${b.resident.name}`,
+      detail: `${a.resident.name} and ${b.resident.name} ${subject}.`,
       accent: a.resident.district.accent,
     });
   }
 
   private endMeeting(agent: Agent) {
     const partner = agent.partner;
-    agent.partner = null;
-    agent.meetingHold = 0;
-    if (partner) {
-      partner.partner = null;
-      partner.meetingHold = 0;
-      this.retarget(partner);
+    for (const one of partner ? [agent, partner] : [agent]) {
+      one.partner = null;
+      one.meetingHold = 0;
+      one.speaking = false;
+      one.chatCooldown = 25 + Math.random() * 35;
+      this.retarget(one);
     }
-    this.retarget(agent);
   }
 
   /** Re-reads every agent's rhythm block. Called when the sim hour ticks over. */
@@ -350,12 +377,13 @@ export class World {
   update(dt: number) {
     this.meetingTimer -= dt;
     if (this.meetingTimer <= 0) {
-      this.meetingTimer = 9 + Math.random() * 9;
+      this.meetingTimer = 4 + Math.random() * 5;
       this.tryMeeting();
     }
 
     for (const agent of this.agents) {
       const rig = agent.rig;
+      agent.chatCooldown -= dt;
 
       if (agent.state === 'indoors') {
         agent.dwell -= dt;
@@ -383,7 +411,8 @@ export class World {
       const blocked = agent.stall > 1.2 && distance < 2.5;
 
       if (distance > ARRIVE && !blocked) {
-        const heading = this.steer(position, agent.dest, dx / distance, dz / distance, distance, rig.radius);
+        const path = this.steer(position, agent.dest, dx / distance, dz / distance, distance, rig.radius);
+        const heading = this.sidestep(agent, path);
         const target = Math.atan2(-heading.x, -heading.z);
         rig.root.rotation.y = turn(rig.root.rotation.y, target, dt * 4);
         // Off-heading by more than ~70 degrees, slow almost to a stop and turn first.
@@ -415,10 +444,32 @@ export class World {
           Math.atan2(-(other.x - position.x), -(other.z - position.z)),
           dt * 5,
         );
-        rig.play('talk');
-        rig.update(dt);
         agent.state = 'meeting';
-        agent.meetingHold -= dt;
+        const partner = agent.partner;
+        // Nothing starts until both have arrived; the first one waits.
+        if (partner.state === 'meeting') {
+          if (!agent.greeted) {
+            agent.greeted = true;
+            if (agent.speaking || Math.random() < 0.5) rig.wave();
+          }
+          if (agent.speaking || partner.speaking) {
+            // The initiator keeps the clock for the pair.
+            if (agent.turnTimer > 0) {
+              agent.turnTimer -= dt;
+              if (agent.turnTimer <= 0) {
+                const next = !agent.speaking;
+                agent.speaking = next;
+                partner.speaking = !next;
+                agent.turnTimer = 0;
+                partner.turnTimer = 0;
+                (next ? agent : partner).turnTimer = 1.8 + Math.random() * 3.4;
+              }
+            }
+          }
+          agent.meetingHold -= dt;
+        }
+        rig.play(agent.speaking && partner.state === 'meeting' ? 'talk' : 'idle');
+        rig.update(dt);
         if (agent.meetingHold <= 0) this.endMeeting(agent);
         continue;
       }
@@ -437,6 +488,75 @@ export class World {
       agent.state = 'idle';
       agent.dwell -= dt;
       if (agent.dwell <= 0) this.retarget(agent);
+    }
+    this.separate(dt);
+  }
+
+  /**
+   * Bends a walking heading away from people in the way. Looks a few units
+   * ahead and steps to whichever side the other person is not on.
+   */
+  private sidestep(agent: Agent, heading: { x: number; z: number }): { x: number; z: number } {
+    const p = agent.rig.root.position;
+    let bx = heading.x;
+    let bz = heading.z;
+    for (const other of this.agents) {
+      if (other === agent || other.state === 'indoors' || other === agent.partner) continue;
+      const q = other.rig.root.position;
+      const ox = q.x - p.x;
+      const oz = q.z - p.z;
+      const ahead = ox * heading.x + oz * heading.z;
+      if (ahead <= 0 || ahead > 4) continue;
+      const side = ox * -heading.z + oz * heading.x;
+      const clearance = agent.rig.radius + other.rig.radius + 0.35;
+      if (Math.abs(side) >= clearance) continue;
+      // Stronger the closer and more head-on the other person is.
+      const push = (1 - ahead / 4) * (1 - Math.abs(side) / clearance) * 1.6;
+      const dir = side >= 0 ? -1 : 1;
+      bx += -heading.z * dir * push;
+      bz += heading.x * dir * push;
+    }
+    const length = Math.hypot(bx, bz) || 1;
+    return { x: bx / length, z: bz / length };
+  }
+
+  /**
+   * Keeps bodies from overlapping and starts chance encounters between free
+   * residents who pass close by.
+   */
+  private separate(dt: number) {
+    const list = this.agents;
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (a.state === 'indoors') continue;
+      const pa = a.rig.root.position;
+      for (let j = i + 1; j < list.length; j++) {
+        const b = list[j];
+        if (b.state === 'indoors') continue;
+        const pb = b.rig.root.position;
+        const dx = pb.x - pa.x;
+        const dz = pb.z - pa.z;
+        const d = Math.hypot(dx, dz);
+        const min = a.rig.radius + b.rig.radius;
+        if (d < min) {
+          const ux = d > 1e-4 ? dx / d : 1;
+          const uz = d > 1e-4 ? dz / d : 0;
+          // Someone standing still gives way less than someone walking.
+          const wa = a.state === 'walking' ? 0.7 : 0.3;
+          const wb = b.state === 'walking' ? 0.7 : 0.3;
+          const share = (min - d) / (wa + wb);
+          pa.x -= ux * share * wa;
+          pa.z -= uz * share * wa;
+          pb.x += ux * share * wb;
+          pb.z += uz * share * wb;
+          this.pushOut(pa, a.rig.radius);
+          this.pushOut(pb, b.rig.radius);
+        }
+        // Two free people passing within a few steps sometimes stop to talk.
+        if (d < 4.5 && this.available(a) && this.available(b) && Math.random() < dt * 0.4) {
+          this.startMeeting(a, b);
+        }
+      }
     }
   }
 

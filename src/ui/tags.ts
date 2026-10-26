@@ -59,7 +59,8 @@ export class NameTags {
     for (let i = 0; i < shown.length; i++) {
       const { agent, x, y } = shown[i];
       const tag = this.at(i);
-      tag.textContent = agent.resident.name;
+      (tag.firstChild as HTMLElement).textContent = agent.resident.name;
+      tag.classList.toggle('is-talking', agent.state === 'meeting' && agent.speaking);
       tag.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
       tag.classList.toggle('is-active', agent === selected);
       tag.hidden = false;
@@ -72,6 +73,11 @@ export class NameTags {
     if (!tag) {
       tag = document.createElement('span');
       tag.className = 'tag';
+      const name = document.createElement('span');
+      const dots = document.createElement('span');
+      dots.className = 'tag-dots';
+      dots.append(document.createElement('i'), document.createElement('i'), document.createElement('i'));
+      tag.append(name, dots);
       this.host.appendChild(tag);
       this.pool[index] = tag;
     }

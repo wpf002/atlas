@@ -4,7 +4,7 @@
  * Each resident is a copy of one of the pack's fifteen outfits, picked from
  * their archetype and sex, with their own skin and hair colour.
  */
-import { AnimationMixer, Group, type AnimationAction } from 'three';
+import { AnimationMixer, Group, LoopOnce, type AnimationAction } from 'three';
 import { ARCHETYPES, BUILDS, HAIR_TONES, SEXES, SKIN_TONES, type ArchetypeId } from '../data/archetypes';
 import type { ResidentRecord } from '../data/districts';
 import { cloneResident, type Outfit } from './model';
@@ -19,6 +19,8 @@ export interface CharacterRig {
   labelHeight: number;
   play(pose: Pose): void;
   setStride(multiplier: number): void;
+  /** Plays the wave once over whatever pose is running, then returns to it. */
+  wave(): void;
   update(dt: number): void;
 }
 
@@ -103,15 +105,40 @@ export function buildCharacter(resident: ResidentRecord, index: number): Charact
   actions.idle.play();
   let current: Pose = 'idle';
 
+  const waveClip = clips.find((c) => c.name === 'Wave');
+  const waveAction = waveClip ? mixer.clipAction(waveClip) : null;
+  if (waveAction) {
+    waveAction.setLoop(LoopOnce, 1);
+    waveAction.clampWhenFinished = false;
+  }
+  let waving = false;
+  mixer.addEventListener('finished', (event) => {
+    if (event.action !== waveAction) return;
+    waving = false;
+    waveAction.fadeOut(0.3);
+    actions[current].reset().fadeIn(0.3).play();
+  });
+
   return {
     root,
     radius: 0.55 * wide,
     labelHeight: (CROWN + 0.4) * tall,
     play(pose) {
       if (pose === current) return;
+      if (waving) {
+        // The wave hands back to whatever pose is current when it ends.
+        current = pose;
+        return;
+      }
       actions[current].fadeOut(0.28);
       actions[pose].reset().fadeIn(0.28).play();
       current = pose;
+    },
+    wave() {
+      if (!waveAction || waving) return;
+      waving = true;
+      actions[current].fadeOut(0.25);
+      waveAction.reset().fadeIn(0.25).play();
     },
     setStride(multiplier) {
       actions.walk.timeScale = multiplier;
