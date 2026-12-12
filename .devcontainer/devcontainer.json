@@ -1,0 +1,16 @@
+{
+  "name": "The Atlas",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:22",
+  "postCreateCommand": "(npm ci || npm install)",
+  "postAttachCommand": "npm run dev",
+  "otherPortsAttributes": {
+    "onAutoForward": "openBrowserOnce"
+  },
+  "customizations": {
+    "codespaces": {
+      "openFiles": [
+        "README.md"
+      ]
+    }
+  }
+}
